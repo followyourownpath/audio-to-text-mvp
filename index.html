@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f7f7f5" />
+  <title>录音转文字</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f7f7f5; color: #202124; }
+    main { width: min(720px, 100%); margin: 0 auto; padding: max(28px, env(safe-area-inset-top)) 18px max(36px, env(safe-area-inset-bottom)); }
+    h1 { font-size: 28px; margin: 10px 0 8px; letter-spacing: -.5px; }
+    .muted { color: #70757a; line-height: 1.6; }
+    .panel { background: white; border: 1px solid #e5e7eb; border-radius: 18px; padding: 18px; margin-top: 20px; }
+    .drop { display: block; border: 1.5px dashed #9ca3af; border-radius: 14px; padding: 28px 16px; text-align: center; cursor: pointer; }
+    .drop strong { display: block; font-size: 17px; margin-bottom: 7px; }
+    .drop:has(input:disabled) { opacity: .6; cursor: wait; }
+    input[type=file] { display: none; }
+    button { border: 0; border-radius: 12px; background: #176b45; color: white; padding: 13px 17px; font-size: 16px; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+    .secondary { background: #edf1ee; color: #202124; }
+    .progress-box { margin-top: 14px; padding: 14px; border-radius: 12px; background: #f3f7f4; }
+    #phase { margin: 0 0 8px; color: #176b45; font-weight: 600; line-height: 1.5; }
+    #progress-meta { margin: 0; color: #555b57; font-size: 13px; line-height: 1.6; }
+    progress { display: block; width: 100%; height: 8px; margin-top: 12px; accent-color: #176b45; }
+    #notice { min-height: 22px; margin: 10px 0 0; color: #5c625e; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+    #notice.error { color: #a33225; }
+    textarea { width: 100%; min-height: 300px; border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px; font: 15px/1.75 -apple-system, BlinkMacSystemFont, sans-serif; resize: vertical; }
+    textarea:disabled { background: #fafafa; color: #202124; }
+    .small { font-size: 13px; }
+    .file-name { overflow-wrap: anywhere; margin-top: 12px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>录音转文字</h1>
+  <p class="muted">从 iPhone 导入录音，自动转换并识别。原始录音和切片仅在本次处理期间暂存，任务结束后自动删除。</p>
+  <section class="panel">
+    <label class="drop" for="audio">
+      <strong>选择录音文件</strong>
+      <span class="muted small">支持 iPhone 语音备忘录导出的 M4A，以及 WAV、MP3 等 FFmpeg 可读取格式</span>
+    </label>
+    <input id="audio" type="file" accept="audio/*,.m4a,.wav,.mp3,.aac,.caf,.aiff,.ogg,.opus" />
+    <div id="filename" class="file-name muted small">尚未选择文件</div>
+    <div class="actions">
+      <button id="start" disabled>开始转写</button>
+    </div>
+    <div class="progress-box" aria-live="polite">
+      <p id="phase">等待选择录音</p>
+      <p id="progress-meta">识别状态、片段进度和用时会显示在这里。</p>
+      <progress id="progress" max="1" value="0"></progress>
+    </div>
+    <p id="notice" role="status"></p>
+    <p class="muted small">长录音会自动切成 110 秒以内的片段。网络或服务暂时失败时，只会重试当前失败片段；连续失败达到 5 次后停止。连接中断时，服务端可能已处理该片段，重试可能产生该片段的重复用量；已成功片段不会重发。</p>
+  </section>
+  <section class="panel">
+    <strong>识别结果</strong>
+    <p class="muted small">成功片段会按录音顺序逐段显示；任务结束后可编辑、复制或导出。</p>
+    <textarea id="result" placeholder="识别结果会显示在这里……" readonly></textarea>
+    <div class="actions">
+      <button id="copy" class="secondary" disabled>复制文字</button>
+      <button id="download" class="secondary" disabled>导出 TXT</button>
+    </div>
+  </section>
+</main>
+<script>
+  const audioInput = document.querySelector('#audio');
+  const startButton = document.querySelector('#start');
+  const copyButton = document.querySelector('#copy');
+  const downloadButton = document.querySelector('#download');
+  const filename = document.querySelector('#filename');
+  const phaseLabel = document.querySelector('#phase');
+  const progressMeta = document.querySelector('#progress-meta');
+  const progressBar = document.querySelector('#progress');
+  const notice = document.querySelector('#notice');
+  const result = document.querySelector('#result');
+  let selectedFile = null;
+  let outputName = 'transcript.txt';
+  let taskRunning = false;
+  let startedAt = null;
+  let latestSnapshot = null;
+  let timerHandle = null;
+
+  const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+  function formatElapsed(seconds) {
+    const wholeSeconds = Math.max(0, Math.floor(seconds));
+    if (wholeSeconds <= 60) return `${wholeSeconds}秒`;
+    const minutes = Math.floor(wholeSeconds / 60);
+    const remainingSeconds = String(wholeSeconds % 60).padStart(2, '0');
+    return `${minutes}分${remainingSeconds}秒`;
+  }
+
+  function setNotice(message = '', isError = false) {
+    notice.textContent = message;
+    notice.classList.toggle('error', isError);
+  }
+
+  function renderProgress(snapshot = latestSnapshot) {
+    const elapsed = startedAt === null ? 0 : (performance.now() - startedAt) / 1000;
+    const elapsedText = `用时 ${formatElapsed(elapsed)}`;
+
+    if (!snapshot || snapshot.total_chunks === 0) {
+      if (snapshot && (snapshot.status === 'completed' || snapshot.status === 'failed')) {
+        progressBar.max = 1;
+        progressBar.value = 0;
+      } else {
+        progressBar.removeAttribute('value');
+      }
+      progressMeta.textContent = elapsedText;
+      return;
+    }
+
+    const successful = snapshot.succeeded_chunks || 0;
+    const failed = snapshot.failed_chunks || 0;
+    const retries = snapshot.retry_count || 0;
+    const parts = [`共 ${snapshot.total_chunks} 段`, `已成功 ${successful} 段`];
+    if (failed > 0) parts.push(`失败 ${failed} 段`);
+    if (retries > 0) parts.push(`已重试 ${retries} 次`);
+    parts.push(elapsedText);
+    progressMeta.textContent = parts.join(' · ');
+
+    progressBar.max = snapshot.total_chunks;
+    progressBar.value = successful;
+
+    if (snapshot.status === 'completed') {
+      phaseLabel.textContent = '识别完成';
+    } else if (snapshot.status === 'failed') {
+      phaseLabel.textContent = '识别已停止';
+    } else if (snapshot.phase === 'converting') {
+      phaseLabel.textContent = '正在转换并切分音频…';
+    } else if (snapshot.phase === 'retrying') {
+      const retryNumber = Math.max(1, (snapshot.current_attempt || 2) - 1);
+      phaseLabel.textContent = `第 ${snapshot.current_chunk}/${snapshot.total_chunks} 段暂时失败，正在进行第 ${retryNumber} 次重试…`;
+    } else {
+      phaseLabel.textContent = `正在识别第 ${snapshot.current_chunk}/${snapshot.total_chunks} 段…`;
+    }
+  }
+
+  function updateResult(snapshot) {
+    result.value = snapshot.text || '';
+    copyButton.disabled = !result.value;
+    downloadButton.disabled = !result.value;
+  }
+
+  async function responseJson(response) {
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new Error(`服务返回了无法读取的响应（HTTP ${response.status}）。`);
+    }
+    if (!response.ok) throw new Error(data.detail || `请求失败：HTTP ${response.status}`);
+    return data;
+  }
+
+  async function createOrFindTask(body) {
+    while (taskRunning) {
+      try {
+        const response = await fetch('/api/transcribe', { method: 'POST', body });
+        return await responseJson(response);
+      } catch (error) {
+        if (error instanceof TypeError) {
+          phaseLabel.textContent = '上传连接暂时中断，正在确认任务状态…';
+          await wait(1000);
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('任务已停止。');
+  }
+
+  async function pollTask(jobId) {
+    while (taskRunning) {
+      try {
+        const response = await fetch(`/api/transcribe/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+        if (response.status >= 500) {
+          phaseLabel.textContent = '状态连接暂时中断，正在自动恢复…';
+          await wait(800);
+          continue;
+        }
+        const snapshot = await responseJson(response);
+        latestSnapshot = snapshot;
+        updateResult(snapshot);
+        renderProgress(snapshot);
+        setNotice();
+
+        if (snapshot.status === 'completed' || snapshot.status === 'failed') return snapshot;
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        phaseLabel.textContent = '状态连接暂时中断，正在自动恢复…';
+        setNotice(error.message, true);
+      }
+      await wait(800);
+    }
+    throw new Error('任务已停止。');
+  }
+
+  audioInput.addEventListener('change', () => {
+    selectedFile = audioInput.files?.[0] || null;
+    filename.textContent = selectedFile
+      ? `${selectedFile.name} · ${(selectedFile.size / 1024 / 1024).toFixed(1)} MiB`
+      : '尚未选择文件';
+    startButton.disabled = !selectedFile || taskRunning;
+    startButton.textContent = '开始转写';
+    latestSnapshot = null;
+    result.value = '';
+    result.readOnly = true;
+    copyButton.disabled = true;
+    downloadButton.disabled = true;
+    phaseLabel.textContent = selectedFile ? '已选择录音，等待开始' : '等待选择录音';
+    progressMeta.textContent = '识别状态、片段进度和用时会显示在这里。';
+    progressBar.max = 1;
+    progressBar.value = 0;
+    setNotice();
+  });
+
+  startButton.addEventListener('click', async () => {
+    if (!selectedFile || taskRunning) return;
+    taskRunning = true;
+    startedAt = performance.now();
+    latestSnapshot = null;
+    result.value = '';
+    result.readOnly = true;
+    copyButton.disabled = true;
+    downloadButton.disabled = true;
+    audioInput.disabled = true;
+    startButton.disabled = true;
+    startButton.textContent = '正在处理…';
+    phaseLabel.textContent = '正在上传录音…';
+    progressMeta.textContent = `用时 ${formatElapsed(0)}`;
+    progressBar.removeAttribute('value');
+    setNotice();
+    timerHandle = setInterval(() => renderProgress(), 250);
+
+    const body = new FormData();
+    body.append('file', selectedFile, selectedFile.name);
+    const clientTaskId = globalThis.crypto?.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    body.append('client_task_id', clientTaskId);
+
+    try {
+      const created = await createOrFindTask(body);
+      outputName = (created.filename || selectedFile.name || 'recording').replace(/\.[^.]+$/, '') + '.txt';
+      phaseLabel.textContent = '正在转换并切分音频…';
+      const finalState = await pollTask(created.job_id);
+      const elapsed = formatElapsed((performance.now() - startedAt) / 1000);
+      if (finalState.status === 'completed') {
+        phaseLabel.textContent = '识别完成';
+        setNotice(`全部片段已完成，用时 ${elapsed}。`);
+      } else {
+        phaseLabel.textContent = '识别已停止';
+        const summary = `任务已停止：成功 ${finalState.succeeded_chunks} 段，失败 ${finalState.failed_chunks} 段，已重试 ${finalState.retry_count} 次，用时 ${elapsed}。`;
+        const restartHint = '再次开始会从头识别全部片段，可能产生重复用量。';
+        setNotice([finalState.error, summary, restartHint].filter(Boolean).join(' '), true);
+      }
+    } catch (error) {
+      phaseLabel.textContent = '任务未能完成';
+      setNotice(error.message, true);
+    } finally {
+      taskRunning = false;
+      audioInput.disabled = false;
+      startButton.disabled = !selectedFile;
+      startButton.textContent = '重新转写全部';
+      result.readOnly = false;
+      if (timerHandle) clearInterval(timerHandle);
+      timerHandle = null;
+      renderProgress(latestSnapshot);
+    }
+  });
+
+  copyButton.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(result.value);
+      setNotice('已复制到剪贴板。');
+    } catch {
+      result.select();
+      setNotice('请长按选中文字并复制。');
+    }
+  });
+
+  downloadButton.addEventListener('click', () => {
+    const blob = new Blob([result.value], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = outputName;
+    link.click();
+    URL.revokeObjectURL(url);
+  });
+</script>
+</body>
+</html>
