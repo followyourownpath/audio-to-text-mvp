@@ -46,6 +46,7 @@
     <div id="filename" class="file-name muted small">尚未选择文件</div>
     <div class="actions">
       <button id="start" disabled>开始转写</button>
+      <button id="cancel" class="secondary" hidden>取消</button>
     </div>
     <div class="progress-box" aria-live="polite">
       <p id="phase">等待选择录音</p>
@@ -68,6 +69,7 @@
 <script>
   const audioInput = document.querySelector('#audio');
   const startButton = document.querySelector('#start');
+  const cancelButton = document.querySelector('#cancel');
   const copyButton = document.querySelector('#copy');
   const downloadButton = document.querySelector('#download');
   const filename = document.querySelector('#filename');
@@ -82,8 +84,28 @@
   let startedAt = null;
   let latestSnapshot = null;
   let timerHandle = null;
+  let abortController = null;
 
-  const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const MAX_UPLOAD_ATTEMPTS = 3;
+  const UPLOAD_RETRY_DELAYS_MS = [2000, 5000];
+  const MAX_POLL_FAILURES = 30;
+
+  const wait = (ms) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    abortController?.signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(new Error('任务已取消。服务端可能已收到并开始转写，重新开始可能重复计费。'));
+    }, { once: true });
+  });
+
+  function signalWithTimeout(ms) {
+    const signals = [];
+    if (abortController) signals.push(abortController.signal);
+    if (typeof AbortSignal.timeout === 'function') signals.push(AbortSignal.timeout(ms));
+    if (signals.length === 0) return undefined;
+    if (signals.length === 1) return signals[0];
+    return typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : signals[0];
+  }
 
   function formatElapsed(seconds) {
     const wholeSeconds = Math.max(0, Math.floor(seconds));
@@ -156,33 +178,73 @@
     return data;
   }
 
-  async function createOrFindTask(body) {
-    while (taskRunning) {
+  async function findTaskByClientId(clientTaskId) {
+    try {
+      const response = await fetch(`/api/client-tasks/${encodeURIComponent(clientTaskId)}`, {
+        cache: 'no-store',
+        signal: signalWithTimeout(15000),
+      });
+      if (response.status === 404) return null;
+      const snapshot = await responseJson(response);
+      return { job_id: snapshot.job_id, filename: snapshot.filename };
+    } catch (error) {
+      if (error.name === 'AbortError' && abortController?.signal.aborted) {
+        throw new Error('任务已取消。服务端可能已收到并开始转写，重新开始可能重复计费。');
+      }
+      return null;
+    }
+  }
+
+  async function createOrFindTask(file, clientTaskId) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+      if (!taskRunning) throw new Error('任务已取消。');
+      const body = new FormData();
+      body.append('file', file, file.name);
+      body.append('client_task_id', clientTaskId);
       try {
-        const response = await fetch('/api/transcribe', { method: 'POST', body });
+        const response = await fetch('/api/transcribe', {
+          method: 'POST',
+          body,
+          signal: signalWithTimeout(10 * 60 * 1000),
+        });
+        if (response.status >= 500) throw new TypeError(`HTTP ${response.status}`);
         return await responseJson(response);
       } catch (error) {
-        if (error instanceof TypeError) {
-          phaseLabel.textContent = '上传连接暂时中断，正在确认任务状态…';
-          await wait(1000);
-          continue;
+        if (error.name === 'AbortError' && abortController?.signal.aborted) {
+          throw new Error('任务已取消。服务端可能已收到并开始转写，重新开始可能重复计费。');
         }
-        throw error;
+        if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+          error = new TypeError('上传超时');
+        }
+        if (!(error instanceof TypeError)) throw error;
+        lastError = error;
+        // Connection dropped: the upload may already have registered.
+        // Check by client_task_id before re-sending the whole file.
+        phaseLabel.textContent = '上传连接暂时中断，正在确认任务是否已创建…';
+        const existing = await findTaskByClientId(clientTaskId);
+        if (existing) return existing;
+        if (attempt < MAX_UPLOAD_ATTEMPTS) {
+          const delay = UPLOAD_RETRY_DELAYS_MS[attempt - 1];
+          phaseLabel.textContent = `上传失败，${Math.round(delay / 1000)} 秒后进行第 ${attempt} 次重试（最多 ${MAX_UPLOAD_ATTEMPTS - 1} 次）…`;
+          await wait(delay);
+        }
       }
     }
-    throw new Error('任务已停止。');
+    throw new Error(`上传连接多次中断，已停止重试（共尝试 ${MAX_UPLOAD_ATTEMPTS} 次）。请检查网络后重新开始；源文件未受影响。${lastError ? `（${lastError.message}）` : ''}`);
   }
 
   async function pollTask(jobId) {
+    let consecutiveFailures = 0;
     while (taskRunning) {
       try {
-        const response = await fetch(`/api/transcribe/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
-        if (response.status >= 500) {
-          phaseLabel.textContent = '状态连接暂时中断，正在自动恢复…';
-          await wait(800);
-          continue;
-        }
+        const response = await fetch(`/api/transcribe/${encodeURIComponent(jobId)}`, {
+          cache: 'no-store',
+          signal: signalWithTimeout(15000),
+        });
+        if (response.status >= 500) throw new TypeError(`HTTP ${response.status}`);
         const snapshot = await responseJson(response);
+        consecutiveFailures = 0;
         latestSnapshot = snapshot;
         updateResult(snapshot);
         renderProgress(snapshot);
@@ -190,13 +252,23 @@
 
         if (snapshot.status === 'completed' || snapshot.status === 'failed') return snapshot;
       } catch (error) {
+        if (error.name === 'AbortError' && abortController?.signal.aborted) {
+          throw new Error('任务已取消。服务端任务可能仍在处理，重新开始可能重复计费。');
+        }
+        if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+          error = new TypeError('状态查询超时');
+        }
         if (!(error instanceof TypeError)) throw error;
+        consecutiveFailures += 1;
+        if (consecutiveFailures > MAX_POLL_FAILURES) {
+          throw new Error('状态连接长时间中断，已停止查询。服务端任务可能仍在处理，请稍后刷新页面确认。');
+        }
         phaseLabel.textContent = '状态连接暂时中断，正在自动恢复…';
         setNotice(error.message, true);
       }
       await wait(800);
     }
-    throw new Error('任务已停止。');
+    throw new Error('任务已取消。');
   }
 
   audioInput.addEventListener('change', () => {
@@ -230,21 +302,22 @@
     audioInput.disabled = true;
     startButton.disabled = true;
     startButton.textContent = '正在处理…';
+    abortController = new AbortController();
+    cancelButton.hidden = false;
     phaseLabel.textContent = '正在上传录音…';
     progressMeta.textContent = `用时 ${formatElapsed(0)}`;
     progressBar.removeAttribute('value');
     setNotice();
     timerHandle = setInterval(() => renderProgress(), 250);
 
-    const body = new FormData();
-    body.append('file', selectedFile, selectedFile.name);
     const clientTaskId = globalThis.crypto?.randomUUID
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    body.append('client_task_id', clientTaskId);
 
+    let taskCreated = false;
     try {
-      const created = await createOrFindTask(body);
+      const created = await createOrFindTask(selectedFile, clientTaskId);
+      taskCreated = true;
       outputName = (created.filename || selectedFile.name || 'recording').replace(/\.[^.]+$/, '') + '.txt';
       phaseLabel.textContent = '正在转换并切分音频…';
       const finalState = await pollTask(created.job_id);
@@ -263,14 +336,22 @@
       setNotice(error.message, true);
     } finally {
       taskRunning = false;
+      abortController = null;
+      cancelButton.hidden = true;
       audioInput.disabled = false;
       startButton.disabled = !selectedFile;
-      startButton.textContent = '重新转写全部';
+      startButton.textContent = taskCreated ? '重新转写全部' : '开始转写';
       result.readOnly = false;
       if (timerHandle) clearInterval(timerHandle);
       timerHandle = null;
       renderProgress(latestSnapshot);
     }
+  });
+
+  cancelButton.addEventListener('click', () => {
+    taskRunning = false;
+    abortController?.abort();
+    phaseLabel.textContent = '正在取消…';
   });
 
   copyButton.addEventListener('click', async () => {

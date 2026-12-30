@@ -304,6 +304,21 @@ async def transcribe(
         return {"job_id": job_id, "filename": filename}
 
 
+@app.get("/api/client-tasks/{client_task_id}")
+async def transcribe_status_by_client(client_task_id: str) -> dict[str, Any]:
+    """Look up a job by the client-generated id.
+
+    Lets the frontend confirm whether an upload actually registered before
+    deciding to re-send the whole file after a connection drop.
+    """
+    remove_expired_jobs()
+    job_id = CLIENT_TASK_JOBS.get(client_task_id)
+    job = JOBS.get(job_id) if job_id else None
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期。")
+    return job_snapshot(job)
+
+
 @app.get("/api/transcribe/{job_id}")
 async def transcribe_status(job_id: str) -> dict[str, Any]:
     remove_expired_jobs()
